@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import auth
+from . import api, auth, comments
 from .analyze import analyze, format_report
 from .config import APP_DIR, DEFAULT_DOWNLOAD_DIR, ensure_stdout, find_ffmpeg, load_config, save_config
 from .http import BiliError
@@ -86,6 +86,7 @@ def cmd_dl(args) -> int:
     cfg["last_out"] = str(opts.out)
     save_config(cfg)
     failed = 0
+    comments_seen = set()
     for url in args.urls:
         t0 = time.time()
         try:
@@ -105,6 +106,12 @@ def cmd_dl(args) -> int:
                     except BiliError as e:
                         print(f"✗ P{result.page.index} 字幕：{e}")
                         failed += 1
+            if args.comments and results:
+                result = results[0]
+                if result.video.bvid not in comments_seen:
+                    comments_seen.add(result.video.bvid)
+                    report = comments.export_video(session, result.video, Path(result.path).parent)
+                    failed += report["status"] != "complete"
         except BiliError as e:
             print(f"✗ {url}: {e}\n")
             failed += 1
@@ -117,8 +124,26 @@ def cmd_dl(args) -> int:
     return 1 if failed else 0
 
 
+def cmd_comments(args) -> int:
+    session, _ = auth.current_session()
+    options = comments.CommentOptions(args.sort, args.up_only, args.limit)
+    with session:
+        try:
+            failed = comments.download_sources(session, args.urls, _opts(args).out, options=options)
+        except KeyboardInterrupt:
+            print("已中断")
+            return 130
+    return 1 if failed else 0
+
+
+def _comment_limit(value: str) -> int:
+    limit = int(value)
+    if limit < 0:
+        raise argparse.ArgumentTypeError("下载上限必须为非负整数")
+    return limit
+
+
 def cmd_info(args) -> int:
-    from . import api
     from .pipeline import choose_tracks, select_tracks
 
     session, _ = auth.current_session()
@@ -153,7 +178,6 @@ def cmd_verify(args) -> int:
 
 
 def cmd_subtitles(args) -> int:
-    from . import api
     from .pipeline import parse_pages, safe_name
     from .subtitles import export_page
 
@@ -331,6 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     dl_sub = dl.add_mutually_exclusive_group()
     dl_sub.add_argument("--subtitles", action="store_true", help="同时保存已下载分 P 的全部可用字幕轨")
     dl_sub.add_argument("--subtitle-track", type=_subtitle_number, metavar="编号", help="随音频仅保存指定编号的字幕轨")
+    dl.add_argument("--comments", action="store_true", help="随音频保存稿件评论和楼中楼")
     dl.add_argument("--no-aac", action="store_true", help="没有无损时不要回退 AAC")
     dl.add_argument("--no-verify", action="store_true", help="跳过频谱核验")
     dl.add_argument("--no-tag", action="store_true", help="不写标签/封面")
@@ -358,6 +383,15 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--compare", action="store_true", help="导出字幕并生成按时间轴对齐的 JSON 对照")
     mode.add_argument("--track", type=_subtitle_number, metavar="编号", help="仅保存指定编号的字幕轨")
     subp.set_defaults(func=cmd_subtitles)
+
+    cp = sub.add_parser("comments", help="仅导出视频评论和楼中楼")
+    cp.add_argument("urls", nargs="+", help="BV 号、视频链接或合集链接")
+    cp.add_argument("-o", "--out", help="输出目录")
+    cp.add_argument("--sort", choices=("hot", "latest"), default="hot", help="按热度或按最新排序（默认 hot）")
+    cp.add_argument("--up-only", action="store_true", help="仅保存 UP 主发帖或回复的楼")
+    cp.add_argument("--limit", type=_comment_limit, metavar="楼数", default=0,
+                    help="每个视频最多保存的主评论楼数（0 表示不限）")
+    cp.set_defaults(func=cmd_comments)
 
     vp = sub.add_parser("verify", help="核验本地音频文件是否为真无损")
     vp.add_argument("files", nargs="+")

@@ -22,6 +22,7 @@ class Video:
     pages: list[Page]
     pubdate: int = 0
     desc: str = ""
+    owner_id: int = 0
 
 
 @dataclass

@@ -75,6 +75,7 @@ def get_video(session, vid: str) -> Video:
         pages=pages,
         pubdate=data.get("pubdate", 0),
         desc=data.get("desc", ""),
+        owner_id=(data.get("owner") or {}).get("mid", 0),
     )
 
 

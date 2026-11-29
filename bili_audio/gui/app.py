@@ -43,6 +43,7 @@ from ..download import download
 from ..pipeline import Options, choose_tracks, parse_pages, process_url, select_tracks
 from ..tracklist import parse_tracklist
 from .batch import BatchPage
+from .comments import CommentsPage
 from .waveform import WaveformView
 
 APP_TITLE = "B 站 Hi-Res 音频下载器 / 音源质检 / 自动分轨"
@@ -418,6 +419,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_download_tab(), "下载无损音频")
         self.batch_page = BatchPage(Path(self._cfg.get("last_out") or DEFAULT_DOWNLOAD_DIR))
         self.tabs.addTab(self.batch_page, "批量下载")
+        self.comments_page = CommentsPage(Path(self._cfg.get("last_out") or DEFAULT_DOWNLOAD_DIR))
+        self.tabs.addTab(self.comments_page, "评论下载")
         self.tabs.addTab(self._build_check_tab(), "音质检测 / 打分")
         self.tabs.addTab(self._build_split_tab(), "自动分轨")
 
@@ -849,11 +852,12 @@ class MainWindow(QMainWindow):
         save_config(cfg)
 
     def closeEvent(self, event) -> None:
-        if self.batch_page.is_busy():
-            self.batch_page.stop()
-            self.tabs.setCurrentWidget(self.batch_page)
-            event.ignore()
-            return
+        for page in (self.batch_page, self.comments_page):
+            if page.is_busy():
+                page.stop()
+                self.tabs.setCurrentWidget(page)
+                event.ignore()
+                return
         self._save_state()
         super().closeEvent(event)
 
