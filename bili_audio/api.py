@@ -30,9 +30,11 @@ def _is_short_link(url: str) -> bool:
     return parsed.scheme in ("http", "https") and host in SHORT_LINK_HOSTS
 
 
-def resolve_url(session, url: str) -> str:
-    """接受 BV 号 / av 号 / 完整链接 / b23.tv 短链，返回 BV 号或 ep/ss 标识。"""
+def resolve_url(session, url: str, *, allow_pgc: bool = False) -> str:
+    """解析普通投稿链接，视频下载入口也可识别影视 ep/ss。"""
     url = url.strip()
+    if allow_pgc and EP_RE.fullmatch(url):
+        return url.lower()
     if BV_RE.fullmatch(url):
         return BV_RE.fullmatch(url).group(1)
     m = AV_RE.fullmatch(url)
@@ -47,6 +49,12 @@ def resolve_url(session, url: str) -> str:
                     url = r.url
             except Exception as e:
                 raise BiliError(-1, f"短链展开失败: {e}")
+        if allow_pgc:
+            parsed = urlparse(url)
+            if parsed.hostname in {"www.bilibili.com", "bilibili.com"}:
+                match = re.fullmatch(r"/bangumi/play/((?:ep|ss)\d+)/?", parsed.path)
+                if match:
+                    return match[1]
         m = BV_RE.search(url)
         if m:
             return m.group(1)
@@ -76,6 +84,62 @@ def get_video(session, vid: str) -> Video:
         pubdate=data.get("pubdate", 0),
         desc=data.get("desc", ""),
     )
+
+
+def get_pgc_video(session, ref: str) -> Video:
+    episode_id = int(ref[2:]) if ref.startswith("ep") else None
+    params = {"ep_id": episode_id} if episode_id is not None else {"season_id": int(ref[2:])}
+    data = api_get(session, "/pgc/view/web/season", params).get("result") or {}
+    episodes = data.get("episodes") or []
+    if episode_id is not None:
+        extras = (ep for section in data.get("section") or [] for ep in section.get("episodes") or [])
+        episode = next((ep for ep in episodes if ep.get("id") == episode_id), None)
+        if episode is None:
+            episode = next((ep for ep in extras if ep.get("id") == episode_id), None)
+        episodes = [episode] if episode else []
+    episodes = [ep for ep in episodes if ep.get("id")]
+    if not episodes:
+        raise BiliError(-1, "没有可识别的剧集")
+
+    pages = [
+        Page(index, int(ep.get("cid") or 0),
+             ep.get("long_title") or ep.get("show_title") or ep.get("title") or f"第 {index} 集",
+             (ep.get("duration") or 0) / 1000, ep_id=int(ep["id"]))
+        for index, ep in enumerate(episodes, 1)
+    ]
+    title = data.get("title") or data.get("season_title") or ref
+    if episode_id is not None:
+        number = str(episodes[0].get("title") or "")
+        prefix = f"第{number}集 " if number.isdecimal() else ""
+        title += f" {prefix}{pages[0].title}"
+    return Video(
+        bvid=(episodes[0].get("bvid") or "") if episode_id is not None else "",
+        aid=int(episodes[0].get("aid") or 0) if episode_id is not None else 0,
+        title=title,
+        owner=(data.get("up_info") or {}).get("uname", ""),
+        cover=data.get("cover", ""),
+        pages=pages,
+        pgc_ref=ref,
+    )
+
+
+def get_video_playurl(session, video: Video, page: Page) -> dict:
+    if page.ep_id is None:
+        return get_playurl(session, video.bvid, page.cid)
+    if not page.cid:
+        raise BiliError(-1, "该剧集暂无可用播放资源")
+    result = api_get(session, "/pgc/player/web/playurl", {
+        "ep_id": page.ep_id, "cid": page.cid, "qn": 127,
+        "fnval": 4048, "fnver": 0, "fourk": 1,
+    }).get("result") or {}
+    if result.get("is_preview"):
+        raise BiliError(-1, "当前账号仅能试看，请使用拥有正片播放权限的账号")
+    if result.get("is_drm"):
+        raise BiliError(-1, "该剧集使用 DRM 保护，无法导出 MP4")
+    if not result.get("dash"):
+        message = result.get("message") or result.get("can_watch_reason")
+        raise BiliError(-1, message or "当前账号没有可下载的剧集 DASH 流")
+    return result
 
 
 def get_playurl(session, bvid: str, cid: int, *, qn: int = 127) -> dict:

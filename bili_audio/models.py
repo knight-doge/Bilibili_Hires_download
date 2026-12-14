@@ -9,7 +9,8 @@ class Page:
     index: int
     cid: int
     title: str
-    duration: int = 0
+    duration: float = 0
+    ep_id: int | None = None
 
 
 @dataclass
@@ -22,6 +23,7 @@ class Video:
     pages: list[Page]
     pubdate: int = 0
     desc: str = ""
+    pgc_ref: str | None = None
 
 
 @dataclass

@@ -43,9 +43,10 @@ from ..download import download
 from ..pipeline import Options, choose_tracks, parse_pages, process_url, select_tracks
 from ..tracklist import parse_tracklist
 from .batch import BatchPage
+from .video import VideoPage
 from .waveform import WaveformView
 
-APP_TITLE = "B 站 Hi-Res 音频下载器 / 音源质检 / 自动分轨"
+APP_TITLE = "B 站视频与 Hi-Res 音频下载器"
 
 
 def _fmt(t: float) -> str:
@@ -416,6 +417,8 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs, 1)
         self.tabs.addTab(self._build_download_tab(), "下载无损音频")
+        self.video_page = VideoPage()
+        self.tabs.addTab(self.video_page, "下载视频")
         self.batch_page = BatchPage(Path(self._cfg.get("last_out") or DEFAULT_DOWNLOAD_DIR))
         self.tabs.addTab(self.batch_page, "批量下载")
         self.tabs.addTab(self._build_check_tab(), "音质检测 / 打分")
@@ -829,6 +832,7 @@ class MainWindow(QMainWindow):
         dlg = LoginDialog(self)
         if dlg.exec():
             self._load_account()
+            self.video_page.refresh_after_login()
             self.log.appendPlainText("登录成功")
             self.check_result.appendPlainText("登录成功")
             if self.url.text().strip() == self._last_parsed_url:
@@ -849,6 +853,11 @@ class MainWindow(QMainWindow):
         save_config(cfg)
 
     def closeEvent(self, event) -> None:
+        if self.video_page.is_busy():
+            self.tabs.setCurrentWidget(self.video_page)
+            self.video_page.log.appendPlainText("当前视频任务仍在运行，请完成后再关闭窗口。")
+            event.ignore()
+            return
         if self.batch_page.is_busy():
             self.batch_page.stop()
             self.tabs.setCurrentWidget(self.batch_page)

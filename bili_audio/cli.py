@@ -140,6 +140,56 @@ def cmd_info(args) -> int:
     return 0
 
 
+def cmd_video(args) -> int:
+    from .video import download_video_page, inspect_video
+
+    cfg = load_config()
+    out = Path(args.out or cfg.get("last_video_out") or cfg.get("last_out") or DEFAULT_DOWNLOAD_DIR)
+    if not args.list:
+        try:
+            find_ffmpeg()
+        except FileNotFoundError as exc:
+            print(f"✗ {exc}")
+            return 1
+    session, _ = auth.current_session()
+    failed = False
+    with session:
+        for url in args.urls:
+            try:
+                video, pages = inspect_video(session, url, args.pages)
+            except Exception as exc:
+                print(f"✗ {url}：{exc}")
+                failed = True
+                continue
+            for streams in pages:
+                page = streams.page
+                if streams.error:
+                    failed = True
+                    continue
+                tracks = [track for track in streams.video_tracks
+                          if args.quality is None or track.id == args.quality]
+                if not tracks:
+                    print(f"✗ {streams.position_label} 没有画质 {args.quality}，可用画质："
+                          + "、".join(dict.fromkeys(str(t.id) for t in streams.video_tracks)))
+                    failed = True
+                    continue
+                if args.list:
+                    print(f"  {streams.position_label} {page.title}")
+                    for track in tracks:
+                        print(f"    {streams.describe(track)} [ID {track.id}] ({round(track.bandwidth / 1000)} kb/s)")
+                    continue
+                try:
+                    download_video_page(session, video, streams, tracks[0], out, threads=args.threads)
+                except Exception as exc:
+                    print(f"✗ {streams.position_label} 下载失败：{exc}")
+                    failed = True
+    if not args.list:
+        cfg = load_config()
+        cfg["last_video_out"] = str(out)
+        save_config(cfg)
+    return int(failed)
+
+
 def cmd_verify(args) -> int:
     rc = 0
     for f in args.files:
@@ -313,7 +363,7 @@ def _subtitle_number(value: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="ba", description="B 站音频与多轨字幕下载")
+    p = argparse.ArgumentParser(prog="ba", description="B 站视频、音频与多轨字幕下载")
     sub = p.add_subparsers(dest="cmd")
 
     lp = sub.add_parser("login", help="扫码登录（或导入 cookies.txt）")
@@ -342,6 +392,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="输出格式：flac/ipod/alac/wav/mp3/aac/source")
     dl.add_argument("--preset", default="medium", help="有损格式预设：low/medium/high")
     dl.set_defaults(func=cmd_dl)
+
+    video = sub.add_parser("video", help="下载视频并合并为 MP4")
+    video.add_argument("urls", nargs="+", help="普通投稿或影视链接，也支持 BV / ep / ss 号")
+    video.add_argument("-o", "--out", help="输出目录")
+    video.add_argument("-p", "--pages", default="all", help="分 P 或剧集位置，如 1 或 1,3-5（默认 all）")
+    video.add_argument("-q", "--quality", type=int, help="画质 ID，省略时选择最高可用画质")
+    video.add_argument("-t", "--threads", type=int, default=4, help="每条流的分片下载线程数")
+    video.add_argument("--list", action="store_true", help="仅列出可用画质与编码")
+    video.set_defaults(func=cmd_video)
 
     ip = sub.add_parser("info", help="只解析，查看可用音轨")
     ip.add_argument("urls", nargs="+")

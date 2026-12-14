@@ -106,3 +106,17 @@ def remux(src: str | Path, dest: str | Path, *, ext: str | None = None) -> Path:
     if p.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
         raise RuntimeError(f"转封装失败: {p.stderr[-500:]}")
     return dest
+
+
+def mux_video(video: Path, audio: Path, dest: Path) -> None:
+    """把 DASH 视频轨和音频轨原样合并为 MP4。"""
+    args = [
+        find_ffmpeg(), "-nostdin", "-y", "-hide_banner", "-v", "error",
+        "-i", str(video), "-i", str(audio),
+        "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+        "-movflags", "+faststart", str(dest),
+    ]
+    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", **hidden_kwargs())
+    if result.returncode or not dest.is_file() or not dest.stat().st_size:
+        raise RuntimeError(f"合并 MP4 失败：{result.stderr.strip()[-500:]}")

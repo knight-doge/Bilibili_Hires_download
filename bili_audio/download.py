@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -72,21 +73,29 @@ def download(
     if dest.exists() and not replace and part.exists() is False:
         return dest.stat().st_size
 
-    sess = requests.Session()
     url_list = list(urls)
-    try:
-        total, ranged = _probe(sess, url_list[0])
-    except Exception:
-        if not refresh:
-            raise
-        url_list = refresh() or url_list
-        total, ranged = _probe(sess, url_list[0])
-    if total <= 0:
-        raise RuntimeError("无法获取文件大小")
+
+    def probe_urls(session, candidates):
+        for index, url in enumerate(candidates):
+            try:
+                total, ranged = _probe(session, url)
+            except (requests.RequestException, OSError, ValueError):
+                continue
+            if total > 0:
+                return total, ranged, [url, *candidates[:index], *candidates[index + 1:]]
+        raise RuntimeError("无法连接流地址或获取文件大小")
+
+    with requests.Session() as session:
+        try:
+            total, ranged, url_list = probe_urls(session, url_list)
+        except RuntimeError:
+            if not refresh:
+                raise
+            total, ranged, url_list = probe_urls(session, refresh() or url_list)
 
     # 续传状态
     chunks: list[_Chunk] = []
-    if part.exists() and state_path.exists():
+    if ranged and part.exists() and part.stat().st_size == total and state_path.exists():
         try:
             st = json.loads(state_path.read_text(encoding="utf-8"))
             if st.get("total") == total and st.get("urls_tail", "") == url_list[0].split("?")[0][-60:]:
@@ -94,23 +103,26 @@ def download(
         except Exception:
             chunks = []
     if not chunks:
-        n = max(1, min(threads, math.ceil(total / CHUNK_MIN)))
+        n = max(1, min(threads, math.ceil(total / CHUNK_MIN))) if ranged else 1
         size = math.ceil(total / n)
         chunks = [_Chunk(i * size, min(total - 1, (i + 1) * size - 1)) for i in range(n)]
         with open(part, "wb") as f:
             f.truncate(total)
 
     lock = threading.Lock()
+    refresh_lock = threading.Lock()
     done = sum(c.pos - c.start for c in chunks)
     stop = threading.Event()
     start_ts = time.time()
     tail = url_list[0].split("?")[0][-60:]
+    state_tmp = state_path.with_suffix(".json.tmp")
 
     def save_state() -> None:
-        state_path.write_text(
+        state_tmp.write_text(
             json.dumps({"total": total, "urls_tail": tail, "chunks": [[c.start, c.end, c.pos] for c in chunks]}),
             encoding="utf-8",
         )
+        state_tmp.replace(state_path)
 
     def report(force: bool = False) -> None:
         if not progress:
@@ -122,50 +134,60 @@ def download(
 
     def worker(chunk: _Chunk) -> None:
         nonlocal done, url_list
-        attempt = 0
-        while chunk.pos <= chunk.end and not stop.is_set():
-            idx = 0
-            while idx < len(url_list):
+        for attempt in range(5):
+            candidates = url_list
+            for url in candidates:
+                if stop.is_set() or chunk.pos > chunk.end:
+                    return
+                if not ranged:
+                    with lock:
+                        done -= chunk.pos
+                        chunk.pos = 0
                 try:
-                    h = {**_headers(), "Range": f"bytes={chunk.pos}-{chunk.end}"}
-                    with requests.get(url_list[idx], headers=h, stream=True, timeout=30) as r:
-                        if r.status_code in (403, 401):
-                            raise PermissionError("403")
+                    headers = _headers()
+                    if ranged:
+                        headers["Range"] = f"bytes={chunk.pos}-{chunk.end}"
+                    with requests.get(url, headers=headers, stream=True, timeout=30) as r:
                         r.raise_for_status()
-                        with open(part, "r+b") as f:
+                        if ranged:
+                            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
+                            if r.status_code != 206 or not match or tuple(map(int, match.groups())) != (
+                                chunk.pos, chunk.end, total,
+                            ):
+                                raise ValueError("服务器返回的分片范围与请求不一致")
+                        elif r.status_code != 200:
+                            raise ValueError("服务器未返回完整音视频流")
+                        with open(part, "r+b", buffering=0) as f:
                             f.seek(chunk.pos)
                             for block in r.iter_content(256 * 1024):
                                 if not block:
                                     continue
                                 if stop.is_set():
                                     return
-                                f.write(block)
-                                chunk.pos += len(block)
+                                if len(block) > chunk.end + 1 - chunk.pos:
+                                    raise ValueError("服务器返回的数据超出分片范围")
+                                written = f.write(block)
                                 with lock:
-                                    done += len(block)
+                                    chunk.pos += written
+                                    done += written
+                                if written != len(block):
+                                    raise OSError("分片写入不完整")
                                 report()
-                    attempt = 0
-                    break
+                    if chunk.pos > chunk.end:
+                        return
                 except Exception:
-                    idx += 1
-                    if idx >= len(url_list):
-                        attempt += 1
-                        if attempt > 4:
-                            stop.set()
-                            return
-                        # 让流程刷新一次取流地址
-                        if refresh:
-                            try:
-                                fresh = refresh()
-                                if fresh:
-                                    with lock:
-                                        url_list = fresh
-                                    idx = 0
-                                    attempt -= 1
-                                    continue
-                            except Exception:
-                                pass
-                        time.sleep(1.5 * attempt)
+                    continue
+            if stop.is_set() or attempt == 4:
+                break
+            with refresh_lock:
+                if refresh and candidates is url_list and not stop.is_set():
+                    try:
+                        url_list = refresh() or url_list
+                    except Exception:
+                        pass
+            if candidates is url_list and stop.wait(1.5 * (attempt + 1)):
+                return
+        stop.set()
 
     ts = [threading.Thread(target=worker, args=(c,), daemon=True) for c in chunks]
     for t in ts:
@@ -176,6 +198,11 @@ def download(
                 t.join(0.3)
             with lock:
                 save_state()
+    except BaseException:
+        stop.set()
+        for t in ts:
+            t.join()
+        raise
     finally:
         with lock:
             save_state()
