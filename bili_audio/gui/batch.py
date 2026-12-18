@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from .. import auth, batch, formats
 from ..pipeline import Options
+from .pages import page_selector
 
 
 class BatchWorker(QThread):
@@ -46,6 +47,8 @@ class BatchWorker(QThread):
 
 
 class BatchPage(QWidget):
+    archive_requested = Signal(str)
+
     def __init__(self, output: Path):
         super().__init__()
         self.queue = None
@@ -85,11 +88,15 @@ class BatchPage(QWidget):
         self.pick_button.clicked.connect(self._pick)
         paths.addWidget(self.output, 1)
         paths.addWidget(self.pick_button)
+        self.song_folders = QCheckBox("每首歌一个文件夹")
+        self.song_folders.setChecked(True)
+        paths.addWidget(self.song_folders)
         settings.addRow("输出目录", paths)
 
         options = QHBoxLayout()
-        self.pages = QLineEdit("all")
-        self.pages.setMaximumWidth(110)
+        self.page_selector = page_selector()
+        self.page_selector.setMaximumWidth(110)
+        self.pages = self.page_selector.lineEdit()
         self.pages.textChanged.connect(self._invalidate)
         self.threads = QComboBox()
         self.threads.addItems(["1", "2", "4", "8"])
@@ -101,7 +108,7 @@ class BatchPage(QWidget):
         self.clean_filenames = QCheckBox("清理文件名")
         self.clean_filenames.setChecked(True)
         self.clean_filenames.setToolTip("清除音频文件名中的空格、标点和表情，保留分 P 编号和扩展名。")
-        for widget in (QLabel("分 P"), self.pages, QLabel("线程"), self.threads,
+        for widget in (QLabel("分 P"), self.page_selector, QLabel("线程"), self.threads,
                        self.verify, self.tags, self.clean_filenames):
             options.addWidget(widget)
         options.addStretch(1)
@@ -136,9 +143,13 @@ class BatchPage(QWidget):
         self.open_button = QPushButton("打开结果文件夹")
         self.open_button.setEnabled(False)
         self.open_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.folder)))
+        self.archive_button = QPushButton("预览与整理")
+        self.archive_button.setEnabled(False)
+        self.archive_button.clicked.connect(lambda: self.archive_requested.emit(self.folder))
         buttons.addWidget(self.download_button, 1)
         buttons.addWidget(self.stop_button)
         buttons.addWidget(self.open_button)
+        buttons.addWidget(self.archive_button)
         layout.addLayout(buttons)
 
         self.progress = QProgressBar()
@@ -195,8 +206,8 @@ class BatchPage(QWidget):
 
     def _set_busy(self, active):
         for widget in (self.sources, self.import_button, self.parse_button, self.output,
-                       self.pick_button, self.pages, self.threads, self.verify, self.tags, self.clean_filenames,
-                       self.preset, self.captions):
+                       self.pick_button, self.page_selector, self.threads, self.verify, self.tags, self.clean_filenames,
+                       self.preset, self.captions, self.song_folders):
             widget.setEnabled(not active)
         self.parameters.setEnabled(not active and self.parameters.count() > 1)
         self.stop_button.setEnabled(active)
@@ -214,9 +225,12 @@ class BatchPage(QWidget):
         opts = Options(out=Path(path), fmt=fmt, preset=self.parameters.currentData() or "medium",
                        audio_priority=priority, fallback_to_source=True,
                        pages=self.pages.text().strip() or "all", threads=int(self.threads.currentText()),
-                       verify=False, tag=self.tags.isChecked(), clean_filenames=self.clean_filenames.isChecked())
+                       verify=False, tag=self.tags.isChecked(), clean_filenames=self.clean_filenames.isChecked(),
+                       song_folders=self.song_folders.isChecked())
         if not download:
             self._invalidate()
+        self.open_button.setEnabled(False)
+        self.archive_button.setEnabled(False)
         self.progress.setRange(0, 0)
         self.log.appendPlainText("—— 开始批量下载 ——" if download else "—— 开始批量解析 ——")
         self._set_busy(True)
@@ -251,6 +265,7 @@ class BatchPage(QWidget):
     def _downloaded(self, folder, summary):
         self.folder = folder
         self.open_button.setEnabled(True)
+        self.archive_button.setEnabled(True)
         for video in summary["videos"]:
             self.table.item(self.rows[video["bvid"]], 4).setText("完成" if video["ok"] else "未完成")
         self.log.appendPlainText(f"{'已停止' if summary['stopped'] else '批量结束'}："

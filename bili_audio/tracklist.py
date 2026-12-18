@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .models import Page
+
 _TS = re.compile(r"(?<!\d)(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?!\d)")
 _INDEX = re.compile(
     r"^\s*(?:#|no\.?|track\s*)?"
@@ -67,6 +69,25 @@ def _clean_title(text: str) -> str:
 
 def normalize(text: str) -> str:
     return text.translate(_FW)
+
+
+def album_song_titles(pages: list[Page]) -> list[str]:
+    """仅在 P1 时长接近后续连续编号曲目的总长时，将其识别为整轨。"""
+    if len(pages) < 4 or any(p.ep_id is not None or not p.duration or p.duration < 0 for p in pages):
+        return []
+    duration = sum(p.duration for p in pages[1:])
+    if abs(pages[0].duration - duration) > duration * 0.1:
+        return []
+    titles = []
+    for number, page in enumerate(pages[1:], 1):
+        match = _INDEX.match(normalize(page.title))
+        if not match or int(match[1] or match[2]) != number:
+            return []
+        title = page.title[match.end():].strip()
+        if not title:
+            return []
+        titles.append(title)
+    return titles
 
 
 def parse_tracklist(text: str, duration: float | None = None) -> ParseResult:

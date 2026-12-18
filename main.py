@@ -34,7 +34,7 @@ def _run():
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    gui_mode = not args or args == ["gui"]
+    gui_mode = not args or args[0] == "gui"
     if not gui_mode:
         _ensure_cli_console()
     try:

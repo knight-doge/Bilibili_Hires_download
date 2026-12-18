@@ -61,6 +61,10 @@ def tag_m4a(path: str | Path, video, page, track, analysis, cover: bytes | None 
 
 def write_report(path: Path, video, page, track, analysis) -> Path:
     out = path.with_suffix(path.suffix + ".json")
+    # 报告与频谱图一起移动后仍能定位图片。日志继续使用原分析结果里的完整路径。
+    spectrum = analysis.get("spectrogram")
+    if spectrum and Path(spectrum).parent == out.parent:
+        analysis = {**analysis, "spectrogram": Path(spectrum).name}
     payload = {
         "video": {"bvid": video.bvid, "aid": video.aid, "title": video.title, "owner": video.owner},
         "page": {"index": page.index, "cid": page.cid, "title": page.title},

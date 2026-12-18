@@ -19,6 +19,7 @@ _test_out/
 *.wav
 *.eac3
 *.spectrum.png
+*.zip
 
 # Bundled ffmpeg (download separately)
 ffmpeg.exe

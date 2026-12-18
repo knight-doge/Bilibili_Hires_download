@@ -8,9 +8,11 @@ from pathlib import Path
 
 from . import auth
 from .analyze import analyze, format_report
-from .config import APP_DIR, DEFAULT_DOWNLOAD_DIR, ensure_stdout, find_ffmpeg, load_config, save_config
+from .archive import PRESETS, available_zip, create_zip, scan_folder
+from .config import APP_DIR, DEFAULT_DOWNLOAD_DIR, ensure_stdout, find_ffmpeg, human_size, load_config, save_config
 from .http import BiliError
 from .pipeline import Options, process_url
+from .song_folders import organize_songs, plan_songs
 
 
 def _qr_to_terminal(url: str) -> None:
@@ -68,6 +70,7 @@ def _opts(args) -> Options:
         threads=getattr(args, "threads", 4),
         pages=getattr(args, "pages", "all"),
         keep_temp=getattr(args, "keep_temp", False),
+        song_folders=getattr(args, "song_folders", False),
         fmt=getattr(args, "fmt", "flac"),
         preset=getattr(args, "preset", "medium"),
     )
@@ -204,7 +207,7 @@ def cmd_verify(args) -> int:
 
 def cmd_subtitles(args) -> int:
     from . import api
-    from .pipeline import parse_pages, safe_name
+    from .pipeline import album_parts, parse_pages, safe_name
     from .subtitles import export_page
 
     session, account = auth.current_session()
@@ -223,9 +226,12 @@ def cmd_subtitles(args) -> int:
             failed += 1
             continue
         print(f"■ {video.title} ({video.bvid})")
+        album = album_parts(video)
         for page in pages:
             print(f"  P{page.index} {page.title}")
-            stem = out / video.bvid / f"{page.index:02d} {safe_name(page.title)}"
+            part = album.get(page.index)
+            stem = (out / video.bvid / part.folder / part.stem() if part else
+                    out / video.bvid / f"{page.index:02d} {safe_name(page.title)}")
             try:
                 failed += export_page(session, video.bvid, page.cid, stem, list_only=args.list,
                                       compare=args.compare, track_number=args.track)
@@ -346,13 +352,80 @@ def cmd_split(args) -> int:
     return 0
 
 
+def cmd_organize(args) -> int:
+    try:
+        root = args.folder.expanduser().resolve(strict=True)
+        files = scan_folder(root)
+        songs = plan_songs(root, files)
+        pending = [song for song in songs if song.pending]
+        count = sum(len(song.pending) for song in pending)
+        other = len(files) - sum(len(song.files) for song in songs)
+        print(f"{len(songs)} 首歌 · {sum(s.has_lyrics for s in songs)} 首有歌词 · "
+              f"待整理 {len(pending)} 首，{count} 个文件 · 其他 {other} 个文件不动")
+        if not songs:
+            print("未找到音频文件。")
+            return 0
+        if not args.apply:
+            print(f"{root.name}/")
+            for song in songs:
+                state = "" if song.pending else "（已整理）"
+                print(f"  {song.directory.as_posix()}/{state}")
+                for entry in song.files:
+                    print(f"    {entry.relative.name}")
+            if count:
+                print("仅预览。加 --apply 将在原目录内移动以上待整理文件。")
+            return 0
+        moved = organize_songs(root, pending)
+        print(f"整理完成，移动 {moved} 个文件 · {root}")
+        return 0
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"✗ {exc}")
+        return 1
+
+
+def cmd_pack(args) -> int:
+    try:
+        root = args.folder.expanduser().resolve(strict=True)
+        files = scan_folder(root)
+        selected = [entry for entry in files if entry.kind in PRESETS[args.preset]]
+        print(f"已选 {len(selected)} / {len(files)} 个文件 · {human_size(sum(e.size for e in selected))}")
+        if args.list:
+            print(f"{root.name}/")
+            shown = set()
+            for entry in selected:
+                for parent in reversed(entry.relative.parents):
+                    if parent.name and parent not in shown:
+                        print(f"{'  ' * len(parent.parts)}{parent.name}/")
+                        shown.add(parent)
+                print(f"{'  ' * len(entry.relative.parts)}{entry.relative.name}  {human_size(entry.size)}")
+            return 0
+        if not selected:
+            raise ValueError("没有符合当前筛选条件的下载文件")
+        target = args.output.expanduser().absolute() if args.output else available_zip(root.with_name(root.name + ".zip"))
+        last = 0.0
+
+        def report(done, total, name):
+            nonlocal last
+            now = time.monotonic()
+            if now - last >= 0.5 and sys.stdout.isatty():
+                print(f"\r正在打包 {done / total:.0%} · {human_size(done)} / {human_size(total)}", end="", flush=True)
+                last = now
+
+        create_zip(root, selected, target, progress=report)
+        print(f"\n已打包 {len(selected)} 个文件 · {target}")
+        return 0
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"✗ {exc}")
+        return 1
+
+
 def cmd_gui(args) -> int:
     try:
         from .gui.app import main as gui_main
     except Exception:
         print("此版本未包含图形界面，请运行 bili-audio.exe")
         return 1
-    return gui_main()
+    return gui_main(args.folder)
 
 
 def _subtitle_number(value: str) -> int:
@@ -385,8 +458,9 @@ def build_parser() -> argparse.ArgumentParser:
     dl.add_argument("--no-verify", action="store_true", help="跳过频谱核验")
     dl.add_argument("--no-tag", action="store_true", help="不写标签/封面")
     dl.add_argument("-t", "--threads", type=int, default=4, help="分片下载线程数")
-    dl.add_argument("-p", "--pages", default="all", help="分 P，如 1 或 1,3-5（默认 all）")
+    dl.add_argument("-p", "--pages", default="all", help="分 P，如 1 或 1,3-5，音乐合辑可选 songs 或 mix（默认 all）")
     dl.add_argument("--keep-temp", action="store_true")
+    dl.add_argument("--song-folders", action="store_true", help="每首歌保存到同名文件夹，合辑整轨保持原目录")
     dl.add_argument("-f", "--format", dest="fmt", default="flac",
                     choices=["flac", "ipod", "alac", "wav", "mp3", "aac", "source"],
                     help="输出格式：flac/ipod/alac/wav/mp3/aac/source")
@@ -396,7 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     video = sub.add_parser("video", help="下载视频并合并为 MP4")
     video.add_argument("urls", nargs="+", help="普通投稿或影视链接，也支持 BV / ep / ss 号")
     video.add_argument("-o", "--out", help="输出目录")
-    video.add_argument("-p", "--pages", default="all", help="分 P 或剧集位置，如 1 或 1,3-5（默认 all）")
+    video.add_argument("-p", "--pages", default="all", help="分 P 或剧集位置，如 1,3-5，音乐合辑可选 songs 或 mix（默认 all）")
     video.add_argument("-q", "--quality", type=int, help="画质 ID，省略时选择最高可用画质")
     video.add_argument("-t", "--threads", type=int, default=4, help="每条流的分片下载线程数")
     video.add_argument("--list", action="store_true", help="仅列出可用画质与编码")
@@ -411,7 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     subp = sub.add_parser("subtitles", help="查询并导出各分 P 的全部可用字幕轨")
     subp.add_argument("urls", nargs="+")
     subp.add_argument("-o", "--out", help="输出目录")
-    subp.add_argument("-p", "--pages", default="all", help="分 P，如 1 或 1,3-5（默认 all）")
+    subp.add_argument("-p", "--pages", default="all", help="分 P，如 1 或 1,3-5，音乐合辑可选 songs 或 mix（默认 all）")
     mode = subp.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true", help="仅列出可用字幕轨")
     mode.add_argument("--compare", action="store_true", help="导出字幕并生成按时间轴对齐的 JSON 对照")
@@ -449,7 +523,21 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--cover", help="封面图片路径，嵌入每个分轨")
     tp.set_defaults(func=cmd_split)
 
+    organize = sub.add_parser("organize", help="每首歌一个文件夹，默认仅预览")
+    organize.add_argument("folder", type=Path, help="要整理的单曲文件夹")
+    organize.add_argument("--apply", action="store_true", help="将音频、报告、频谱图和歌词移动到同名文件夹")
+    organize.set_defaults(func=cmd_organize)
+
+    pack = sub.add_parser("pack", help="预览下载文件夹或保留目录结构打包 ZIP")
+    pack.add_argument("folder", type=Path, help="已下载的文件夹")
+    pack.add_argument("--preset", choices=PRESETS, default="media",
+                      help="media 音视频和字幕歌词（默认），audio 仅音频，all 含报告和图片")
+    pack.add_argument("--list", action="store_true", help="只预览将要打包的文件")
+    pack.add_argument("-o", "--output", type=Path, help="目标 ZIP 文件，默认与源文件夹同级")
+    pack.set_defaults(func=cmd_pack)
+
     gp = sub.add_parser("gui", help="打开图形界面")
+    gp.add_argument("folder", nargs="?", type=Path, help="直接预览已下载的文件夹")
     gp.set_defaults(func=cmd_gui)
     return p
 

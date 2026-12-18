@@ -18,6 +18,7 @@ from .download import download
 from .models import DownloadResult, Page, Track, Video
 from .remux import probe, remux
 from .tag import write_report
+from .tracklist import album_song_titles
 
 _BAD = re.compile(r'[\\/:*?"<>|\r\n\t]')
 
@@ -52,9 +53,39 @@ class Options:
     audio_priority: tuple[str, ...] = ()
     fallback_to_source: bool = False
     clean_filenames: bool = False
+    song_folders: bool = False
 
 
 Log = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class AlbumPart:
+    folder: str
+    title: str
+    number: int
+    total: int
+
+    def stem(self, clean: bool = False) -> str:
+        if self.folder == "整轨":
+            return "完整合辑"
+        number = str(self.number).zfill(max(2, len(str(self.total))))
+        return number + clean_stem(self.title) if clean else f"{number} {safe_name(self.title, 72)}"
+
+
+def album_parts(video: Video) -> dict[int, AlbumPart]:
+    """按完整投稿分配曲号，选取部分曲目和批量重试时保持相同路径。"""
+    titles = album_song_titles(video.pages)
+    if not titles:
+        return {}
+    parts = {video.pages[0].index: AlbumPart("整轨", video.title, 1, 1)}
+    for number, (page, title) in enumerate(zip(video.pages[1:], titles), 1):
+        parts[page.index] = AlbumPart("单曲", title, number, len(titles))
+    return parts
+
+
+def album_folder(video: Video) -> str:
+    return f"{safe_name(video.title, 72)} [{video.bvid}]"
 
 
 def select_tracks(dash: dict, opts: Options) -> list[Track]:
@@ -134,18 +165,32 @@ def choose_tracks(tracks: list[Track], opts: Options) -> tuple[list[Track], str 
     return chosen, note
 
 
-def parse_pages(spec: str, pages: list[Page]) -> list[Page]:
-    if spec.lower() == "all":
+def parse_pages(spec: str, pages: list[Page], *, strict: bool = False) -> list[Page]:
+    spec = spec.strip().lower()
+    if spec == "all":
         return pages
+    if spec in ("songs", "单曲", "mix", "整轨"):
+        if not album_song_titles(pages):
+            raise ValueError("未识别到整轨和连续编号的单曲，请填写分 P 编号或 all")
+        return pages[1:] if spec in ("songs", "单曲") else pages[:1]
     wanted: set[int] = set()
-    for part in spec.split(","):
-        part = part.strip()
-        if "-" in part:
-            a, b = part.split("-", 1)
-            start, end = int(a), int(b)
-            wanted.update(page.index for page in pages if start <= page.index <= end)
-        elif part:
-            wanted.add(int(part))
+    available = {page.index for page in pages}
+    try:
+        for part in spec.split(","):
+            if not part.strip() and not strict:
+                continue
+            first, sep, last = part.partition("-")
+            start = int(first)
+            end = int(last) if sep else start
+            if strict and (start not in available or end not in available or start > end):
+                raise ValueError
+            if sep:
+                wanted.update(index for index in available if start <= index <= end)
+            else:
+                wanted.add(start)
+    except ValueError:
+        label = "集数无效" if pages and pages[0].ep_id is not None else "分 P 无效"
+        raise ValueError(f"{label}，可选 1–{len(pages)}，例如 1、1,3-5 或 all") from None
     return [p for p in pages if p.index in wanted]
 
 
@@ -172,6 +217,9 @@ def process_video(session, video: Video, opts: Options, log: Log = print, progre
     log(f"■ {video.title}  ({video.bvid}, {video.owner}, {len(video.pages)}P)")
 
     out_root = Path(opts.out)
+    album = album_parts(video)
+    if album:
+        log(f"  整轨 P1 · 单曲 P2–P{len(video.pages)} · 按整轨和单曲分文件夹")
     results: list[DownloadResult] = []
     cover = _fetch_cover(video.cover) if opts.tag else None
 
@@ -184,11 +232,16 @@ def process_video(session, video: Video, opts: Options, log: Log = print, progre
         if not chosen:
             continue
 
-        base_dir = out_root if len(video.pages) == 1 else out_root / safe_name(video.title)
-        if opts.clean_filenames:
-            stem = clean_stem(video.title) if len(video.pages) == 1 else f"{page.index:02d}{clean_stem(page.title)}"
+        part = album.get(page.index)
+        if part:
+            base_dir = out_root / album_folder(video) / part.folder
+            stem = part.stem(opts.clean_filenames)
         else:
-            stem = safe_name(video.title) if len(video.pages) == 1 else f"{page.index:02d} {safe_name(page.title)}"
+            base_dir = out_root if len(video.pages) == 1 else out_root / safe_name(video.title)
+            if opts.clean_filenames:
+                stem = clean_stem(video.title) if len(video.pages) == 1 else f"{page.index:02d}{clean_stem(page.title)}"
+            else:
+                stem = safe_name(video.title) if len(video.pages) == 1 else f"{page.index:02d} {safe_name(page.title)}"
 
         for track in chosen:
             fmt = opts.fmt
@@ -202,7 +255,10 @@ def process_video(session, video: Video, opts: Options, log: Log = print, progre
             file_stem = stem
             if track.kind == "dolby":
                 file_stem += "Atmos" if opts.clean_filenames else " [Atmos]"
-            final = base_dir / f"{file_stem}.{target_ext}"
+            folder = base_dir
+            if opts.song_folders and (not part or part.folder == "单曲") and base_dir.name != file_stem:
+                folder = base_dir / file_stem
+            final = folder / f"{file_stem}.{target_ext}"
 
             def refresh(_cid=page.cid, _kind=track.kind) -> list[str]:
                 d = api.get_playurl(session, video.bvid, _cid).get("dash") or {}
@@ -210,7 +266,7 @@ def process_video(session, video: Video, opts: Options, log: Log = print, progre
                 t = next((x for x in ts if x.kind == _kind), None)
                 return t.urls if t else []
 
-            temp = base_dir / f".{stem}.{track.kind}.m4s"
+            temp = folder / f".{stem}.{track.kind}.m4s"
             try:
                 download(
                     track.urls,
@@ -233,7 +289,7 @@ def process_video(session, video: Video, opts: Options, log: Log = print, progre
                         except RuntimeError:
                             fmt = "source"
                             target_ext = track.ext
-                            final = base_dir / f"{file_stem}.{target_ext}"
+                            final = folder / f"{file_stem}.{target_ext}"
                             log("  ! 预设格式转换失败，改为保留原始音轨")
                             remux(temp, final, ext=target_ext)
                         finally:
@@ -277,13 +333,14 @@ def process_video(session, video: Video, opts: Options, log: Log = print, progre
 
             if opts.tag:
                 try:
+                    title = page.title if len(video.pages) > 1 else video.title
                     formats.tag_audio(
                         final,
-                        title=page.title if len(video.pages) > 1 else video.title,
+                        title=part.title if part else title,
                         artist=video.owner,
                         album=video.title,
-                        track=page.index,
-                        total=len(video.pages),
+                        track=part.number if part else page.index,
+                        total=part.total if part else len(video.pages),
                         comment=f"bilibili {video.bvid} P{page.index} | {track.label} | {formats.describe(fmt, opts.preset)}",
                         cover=cover,
                     )

@@ -1,6 +1,7 @@
 """普通投稿与影视剧集下载页。"""
 from __future__ import annotations
 
+from os.path import commonpath
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
 from .. import auth
 from ..config import DEFAULT_DOWNLOAD_DIR, find_ffmpeg, human_size, load_config, save_config
 from ..video import download_video_page, inspect_video
+from .pages import page_selector
 
 
 class VideoWorker(QThread):
@@ -69,6 +71,8 @@ class VideoWorker(QThread):
 
 
 class VideoPage(QWidget):
+    archive_requested = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.worker = None
@@ -83,11 +87,11 @@ class VideoPage(QWidget):
         self.url = QLineEdit()
         self.url.setPlaceholderText("输入普通投稿、影视剧集链接或 BV / ep / ss 号")
         self.url.textChanged.connect(self._reset)
-        self.pages = QLineEdit("all")
-        self.pages.setPlaceholderText("例如 1、1,3-5 或 all")
+        selector = page_selector()
+        self.pages = selector.lineEdit()
         self.pages.textChanged.connect(self._reset)
         form.addRow("视频", self.url)
-        form.addRow("分 P / 集数", self.pages)
+        form.addRow("分 P / 集数", selector)
         self.out = QLineEdit(str(cfg.get("last_video_out") or cfg.get("last_out") or DEFAULT_DOWNLOAD_DIR))
         browse = QPushButton("选择…")
         browse.clicked.connect(self._pick_folder)
@@ -113,7 +117,10 @@ class VideoPage(QWidget):
         self.open_button = QPushButton("打开输出文件夹")
         self.open_button.setEnabled(False)
         self.open_button.clicked.connect(self._open_folder)
-        for button in (self.parse_button, self.start_button, self.open_button):
+        self.archive_button = QPushButton("预览与打包")
+        self.archive_button.setEnabled(False)
+        self.archive_button.clicked.connect(lambda: self.archive_requested.emit(str(self.result_folder)))
+        for button in (self.parse_button, self.start_button, self.open_button, self.archive_button):
             actions.addWidget(button)
         actions.addStretch(1)
         layout.addLayout(actions)
@@ -125,7 +132,7 @@ class VideoPage(QWidget):
         layout.addWidget(self.progress_bar)
         self.log = QPlainTextEdit(readOnly=True)
         layout.addWidget(self.log, 1)
-        self.inputs = (self.url, self.pages, self.out, browse, self.table, self.parse_button)
+        self.inputs = (self.url, selector, self.out, browse, self.table, self.parse_button)
 
     def is_busy(self) -> bool:
         return self.worker is not None
@@ -150,6 +157,7 @@ class VideoPage(QWidget):
         self.progress_bar.setValue(0)
         self.log.clear()
         self.open_button.setEnabled(False)
+        self.archive_button.setEnabled(False)
         for widget in (*self.inputs, self.start_button):
             widget.setEnabled(False)
         worker.log.connect(self.log.appendPlainText)
@@ -184,7 +192,10 @@ class VideoPage(QWidget):
         for row, streams in enumerate(pages):
             page = streams.page
             prefix = f"{page.index:02d}" if page.ep_id is not None else f"P{page.index}"
-            self.table.setItem(row, 0, QTableWidgetItem(f"{prefix} {page.title}"))
+            name = page.title
+            if streams.album_part:
+                name = f"{streams.album_part.folder} / {streams.album_part.stem()}"
+            self.table.setItem(row, 0, QTableWidgetItem(f"{prefix} {name}"))
             if streams.error:
                 self.table.setItem(row, 1, QTableWidgetItem(streams.error))
                 continue
@@ -221,8 +232,9 @@ class VideoPage(QWidget):
     def _completed(self, paths) -> None:
         count = len(self.worker.jobs)
         if paths:
-            self.result_folder = paths[0].parent
+            self.result_folder = Path(commonpath([path.resolve().parent for path in paths]))
             self.open_button.setEnabled(True)
+            self.archive_button.setEnabled(True)
         self.progress_bar.setValue(1000 if len(paths) == count else 0)
         self.status.setText(f"已完成 {len(paths)}/{count} 个视频" +
                             ("，失败详情见下方日志" if len(paths) != count else ""))

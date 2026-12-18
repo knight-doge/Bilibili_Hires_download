@@ -41,8 +41,10 @@ from .. import split as splitmod
 from ..config import DEFAULT_DOWNLOAD_DIR, REFERER, UA, human_size, load_config, save_config
 from ..download import download
 from ..pipeline import Options, choose_tracks, parse_pages, process_url, select_tracks
-from ..tracklist import parse_tracklist
+from ..tracklist import album_song_titles, parse_tracklist
+from .archive import ArchivePage
 from .batch import BatchPage
+from .pages import page_selector
 from .video import VideoPage
 from .waveform import WaveformView
 
@@ -125,10 +127,11 @@ class ParseWorker(QThread):
     done = Signal(object, object, object, object)
     failed = Signal(str)
 
-    def __init__(self, url: str, opts: Options):
+    def __init__(self, url: str, opts: Options, *, load_captions: bool = False):
         super().__init__()
         self.url = url
         self.opts = opts
+        self.load_captions = load_captions
 
     def run(self) -> None:
         try:
@@ -139,6 +142,9 @@ class ParseWorker(QThread):
             if not pages:
                 raise ValueError("未选中任何分 P")
             dash = (api.get_playurl(session, video.bvid, pages[0].cid).get("dash") or {})
+            if len(pages) > 20 and not self.load_captions and album_song_titles(video.pages):
+                self.done.emit(video, select_tracks(dash, self.opts), None, [])
+                return
             caption_tracks, errors = [], []
             for page in pages:
                 try:
@@ -186,7 +192,8 @@ class DownloadWorker(QThread):
                     self.log.emit(f"  ! P{result.page.index} 字幕导出失败：{e}")
             if pending:
                 self.log.emit("  ! 部分已选字幕找不到对应的音频文件，未保存")
-            folder = str(Path(results[0].path).parent) if results else str(self.opts.out)
+            folders = [Path(result.path).resolve().parent for result in results]
+            folder = os.path.commonpath(folders) if folders else str(self.opts.out)
             self.finished_ok.emit(len(results), folder)
         except Exception as e:
             self.failed.emit(f"{e}\n{traceback.format_exc(limit=2)}")
@@ -374,7 +381,7 @@ class SplitExportWorker(QThread):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, folder: Path | None = None):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
         self.resize(1080, 820)
@@ -419,12 +426,34 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_download_tab(), "下载无损音频")
         self.video_page = VideoPage()
         self.tabs.addTab(self.video_page, "下载视频")
-        self.batch_page = BatchPage(Path(self._cfg.get("last_out") or DEFAULT_DOWNLOAD_DIR))
+        initial = Path(self._cfg.get("last_out") or DEFAULT_DOWNLOAD_DIR)
+        self.batch_page = BatchPage(initial)
+        self.batch_page.song_folders.setChecked(self._cfg.get("batch_song_folders", True))
         self.tabs.addTab(self.batch_page, "批量下载")
         self.tabs.addTab(self._build_check_tab(), "音质检测 / 打分")
         self.tabs.addTab(self._build_split_tab(), "自动分轨")
+        self.archive_page = ArchivePage(initial)
+        self.tabs.addTab(self.archive_page, "文件夹预览与整理")
+        self.video_page.archive_requested.connect(self._preview_folder)
+        self.batch_page.archive_requested.connect(self._preview_folder)
 
+        if folder is None:
+            self._load_account()
+        else:
+            self.account.setText("本地模式")
+            self._preview_folder(folder)
+            self.tabs.currentChanged.connect(self._leave_local_mode)
+
+    def _leave_local_mode(self, index):
+        self.tabs.currentChanged.disconnect(self._leave_local_mode)
         self._load_account()
+
+    def _preview_folder(self, folder):
+        self.tabs.setCurrentWidget(self.archive_page)
+        if self.archive_page.is_busy():
+            QMessageBox.information(self, "任务进行中", "请先等待当前文件夹任务完成，或点击取消。")
+            return
+        self.archive_page.load_folder(folder)
 
     # ---------------- 下载页 ----------------
     def _build_download_tab(self) -> QWidget:
@@ -463,11 +492,16 @@ class MainWindow(QMainWindow):
         line.addWidget(self.out, 1)
         line.addWidget(self._paste_button(self.out))
         line.addWidget(pick)
+        self.cb_song_folders = QCheckBox("每首歌一个文件夹")
+        self.cb_song_folders.setChecked(self._cfg.get("song_folders", True))
+        self.cb_song_folders.setToolTip("每首音频与报告、频谱图和歌词放在同名文件夹中。合辑整轨保持原目录。")
+        line.addWidget(self.cb_song_folders)
         opts_box.addRow("输出目录", line)
 
         line2 = QHBoxLayout()
-        self.pages = QLineEdit("all")
-        self.pages.setMaximumWidth(150)
+        selector = page_selector()
+        selector.setMaximumWidth(150)
+        self.pages = selector.lineEdit()
         self.threads = QComboBox()
         self.threads.addItems(["2", "4", "8", "12"])
         self.threads.setCurrentText("4")
@@ -480,7 +514,7 @@ class MainWindow(QMainWindow):
         self.cb_clean_filenames.setChecked(True)
         self.cb_clean_filenames.setToolTip("清除音频文件名中的空格、标点和表情，保留分 P 编号和扩展名。")
         line2.addWidget(QLabel("分 P"))
-        line2.addWidget(self.pages)
+        line2.addWidget(selector)
         line2.addWidget(QLabel("线程"))
         line2.addWidget(self.threads)
         line2.addWidget(self.cb_atmos)
@@ -498,6 +532,10 @@ class MainWindow(QMainWindow):
         self.subtitle_row.setContentsMargins(4, 0, 4, 0)
         self.subtitle_hint = QLabel("解析视频后显示可用字幕")
         self.subtitle_row.addWidget(self.subtitle_hint)
+        self.load_captions = QPushButton("读取所选分 P 的字幕")
+        self.load_captions.clicked.connect(lambda: self.parse(load_captions=True))
+        self.load_captions.hide()
+        self.subtitle_row.addWidget(self.load_captions)
         self.subtitle_row.addStretch(1)
         caption_scroll.setWidget(caption_panel)
         caption_scroll.setFixedHeight(max(self.subtitle_hint.sizeHint().height(), self.cb_tag.sizeHint().height())
@@ -506,8 +544,8 @@ class MainWindow(QMainWindow):
 
         fmt_row = QHBoxLayout()
         self.fmt_box = QComboBox()
-        for fid in ("flac", "ipod", "alac", "wav", "mp3", "aac"):
-            self.fmt_box.addItem(formats.FORMATS[fid].label, fid)
+        for fid in ("flac", "source", "ipod", "alac", "wav", "mp3", "aac"):
+            self.fmt_box.addItem(formats.get_format(fid).label, fid)
         self.fmt_box.currentIndexChanged.connect(self._fmt_changed)
         self.preset_box = QComboBox()
         fmt_row.addWidget(QLabel("输出格式"))
@@ -529,6 +567,7 @@ class MainWindow(QMainWindow):
         self.url.textChanged.connect(self._invalidate_download)
         self.pages.textChanged.connect(self._invalidate_download)
         self.pages.editingFinished.connect(self._reload_download_pages)
+        selector.activated.connect(self._reload_download_pages)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
@@ -790,6 +829,8 @@ class MainWindow(QMainWindow):
         self.preset_box.clear()
         for p in formats.preset_choices(fid):
             self.preset_box.addItem(f"{p.label} — {p.desc}", p.id)
+        if fid == "source":
+            self.preset_box.addItem("原始编码")
         for i in range(self.preset_box.count()):
             if self.preset_box.itemData(i) == "medium":
                 self.preset_box.setCurrentIndex(i)
@@ -802,7 +843,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "fmt_hint"):
             return
         fid = self.fmt_box.currentData() or "flac"
-        self.fmt_hint.setText("无损" if formats.FORMATS[fid].lossless else "有损")
+        if fid == "source":
+            self.fmt_hint.setText("保留原始音轨，不重新编码")
+        else:
+            self.fmt_hint.setText("无损" if formats.get_format(fid).lossless else "有损")
 
     # ---------------- 通用 ----------------
     def _opts(self) -> Options:
@@ -813,6 +857,7 @@ class MainWindow(QMainWindow):
             verify=self.cb_verify.isChecked(),
             tag=self.cb_tag.isChecked(),
             clean_filenames=self.cb_clean_filenames.isChecked(),
+            song_folders=self.cb_song_folders.isChecked(),
             threads=int(self.threads.currentText()),
             pages=self.pages.text().strip() or "all",
             fmt=self.fmt_box.currentData() or "flac",
@@ -846,6 +891,8 @@ class MainWindow(QMainWindow):
 
     def _save_state(self) -> None:
         cfg = load_config()
+        cfg["song_folders"] = self.cb_song_folders.isChecked()
+        cfg["batch_song_folders"] = self.batch_page.song_folders.isChecked()
         if self.out.text().strip():
             cfg["last_out"] = self.out.text().strip()
         if self.split_out.text().strip():
@@ -861,6 +908,11 @@ class MainWindow(QMainWindow):
         if self.batch_page.is_busy():
             self.batch_page.stop()
             self.tabs.setCurrentWidget(self.batch_page)
+            event.ignore()
+            return
+        if self.archive_page.is_busy():
+            self.tabs.setCurrentWidget(self.archive_page)
+            QMessageBox.information(self, "任务进行中", "请等待文件夹任务完成，或点击取消后再关闭窗口。")
             event.ignore()
             return
         self._save_state()
@@ -924,6 +976,7 @@ class MainWindow(QMainWindow):
             self.subtitle_row.removeWidget(box)
             box.deleteLater()
         self._subtitle_checks.clear()
+        self.load_captions.hide()
         self.subtitle_hint.setText("解析视频后显示可用字幕")
         self.subtitle_hint.show()
 
@@ -931,7 +984,7 @@ class MainWindow(QMainWindow):
         if self._parsed_inputs is None and self.url.text().strip() == self._last_parsed_url:
             self.parse()
 
-    def parse(self) -> None:
+    def parse(self, *, load_captions: bool = False) -> None:
         url = self.url.text().strip()
         if not url or not self.btn_parse.isEnabled():
             return
@@ -940,7 +993,7 @@ class MainWindow(QMainWindow):
         self.table.setRowCount(0)
         self.title.setText("解析中…")
         self.subtitle_hint.setText("正在读取字幕…")
-        self.download_worker = ParseWorker(url, self._opts())
+        self.download_worker = ParseWorker(url, self._opts(), load_captions=load_captions)
         self.download_worker.done.connect(self._parsed)
         self.download_worker.failed.connect(self._parse_failed)
         self.download_worker.start()
@@ -956,7 +1009,11 @@ class MainWindow(QMainWindow):
         self.video = video
         self.tracks = tracks
         self.pages.setPlaceholderText(f"1-{len(video.pages)}")
-        self.title.setText(f"{video.title}\n{video.bvid} · {video.owner} · {len(video.pages)}P")
+        details = f"{video.bvid} · {video.owner} · {len(video.pages)}P"
+        songs = album_song_titles(video.pages)
+        if songs:
+            details += f" · P1 整轨与 P2–P{len(video.pages)} 的 {len(songs)} 首单曲分文件夹保存"
+        self.title.setText(f"{video.title}\n{details}")
         chosen, note = choose_tracks(tracks, self._opts())
         self.table.setRowCount(len(tracks))
         for i, t in enumerate(tracks):
@@ -969,9 +1026,12 @@ class MainWindow(QMainWindow):
         if note:
             self.log.appendPlainText(f"! {note}")
         self.subtitle_hint.setText("无可用字幕" if not errors else "部分字幕未能读取，请查看日志")
+        if captions is None:
+            self.subtitle_hint.setText("长歌单可按需读取字幕")
+            self.load_captions.show()
         for error in errors:
             self.log.appendPlainText(f"! {error}")
-        for page, page_tracks in captions:
+        for page, page_tracks in captions or []:
             for i, track in enumerate(page_tracks, 1):
                 if not track.get("subtitle_url"):
                     continue
@@ -1025,9 +1085,13 @@ class MainWindow(QMainWindow):
         box.setIcon(QMessageBox.Information)
         box.setText(text)
         open_btn = box.addButton("打开文件夹", QMessageBox.ActionRole)
+        archive_btn = box.addButton("预览与整理", QMessageBox.ActionRole)
+        archive_btn.setEnabled(bool(folder))
         box.addButton("确定", QMessageBox.AcceptRole)
         box.exec()
-        if box.clickedButton() is open_btn:
+        if box.clickedButton() is archive_btn:
+            self._preview_folder(folder)
+        elif box.clickedButton() is open_btn:
             try:
                 if folder and Path(folder).exists():
                     os.startfile(folder)
@@ -1282,9 +1346,9 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "导出失败", msg)
 
 
-def main() -> int:
+def main(folder: Path | None = None) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
-    w = MainWindow()
+    w = MainWindow(folder)
     w.show()
     return app.exec()

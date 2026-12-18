@@ -24,6 +24,32 @@ class GuiSubtitleTests(unittest.TestCase):
         self.assertTrue(window.download_worker.wait(3000))
         self.app.processEvents()
 
+    def test_long_album_defers_subtitle_queries_until_requested(self):
+        pages = [Page(1, 1, "整轨", 4200)] + [Page(i + 1, i + 1, f"{i}.歌曲", 200) for i in range(1, 22)]
+        video = SimpleNamespace(bvid="BV1GJ4m1g7Sk", title="歌单", owner="测试", pages=pages)
+        dash = {"dash": {"audio": [{"id": 30280, "baseUrl": "https://example.org/audio"}]}}
+        with patch.object(gui.auth, "current_session", return_value=(object(), None)), \
+                patch.object(gui.api, "get_video", return_value=video), \
+                patch.object(gui.api, "get_playurl", return_value=dash) as play, \
+                patch.object(gui.subtitles, "get_tracks", return_value=[]) as captions, \
+                patch.object(gui, "load_config", return_value={}), patch.object(gui, "save_config"):
+            window = gui.MainWindow()
+            window.url.setText(video.bvid)
+            window.pages.setText("单曲")
+            window.btn_parse.click()
+            self.wait_for_worker(window)
+            captions.assert_not_called()
+            self.assertEqual(play.call_args.args[-1], 2)
+            self.assertTrue(window.btn_download.isEnabled())
+            self.assertFalse(window.load_captions.isHidden())
+            window.load_captions.click()
+            self.wait_for_worker(window)
+            self.assertEqual([c.args[-1] for c in captions.call_args_list], list(range(2, 23)))
+            self.assertTrue(window.load_captions.isHidden())
+            window.close()
+            window.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
     def test_loads_subtitles_and_downloads_only_checked_tracks_for_selected_page(self):
         video = SimpleNamespace(bvid="BV1GJ4m1g7Sk", title="测试", owner="测试", pages=[Page(1, 7, "一"), Page(2, 8, "二")])
         track = {"lan": "zh-CN", "lan_doc": "中文"}

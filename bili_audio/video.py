@@ -10,7 +10,7 @@ from pathlib import Path
 from . import api
 from .download import download
 from .models import Page, Video
-from .pipeline import parse_pages, safe_name
+from .pipeline import AlbumPart, album_folder, album_parts, parse_pages, safe_name
 from .remux import mux_video
 
 _CODECS = {"avc1": "H.264", "hev1": "HEVC", "hvc1": "HEVC", "av01": "AV1"}
@@ -47,6 +47,7 @@ class PageStreams:
     audio: DashStream | None = None
     error: str = ""
     quality_names: dict[int, str] = field(default_factory=dict)
+    album_part: AlbumPart | None = None
 
     @property
     def position_label(self) -> str:
@@ -88,23 +89,14 @@ def _dash_streams(entries: list[dict]) -> list[DashStream]:
 def inspect_video(session, url: str, page_spec: str, log=print) -> tuple[Video, list[PageStreams]]:
     ref = api.resolve_url(session, url, allow_pgc=True)
     video = api.get_pgc_video(session, ref) if ref.startswith(("ep", "ss")) else api.get_video(session, ref)
-    page_spec = page_spec.strip()
-    try:
-        pages = parse_pages(page_spec, video.pages)
-        if page_spec.lower() != "all":
-            available = {page.index for page in video.pages}
-            for part in page_spec.split(","):
-                start, sep, end = part.partition("-")
-                first, last = int(start), int(end) if sep else int(start)
-                if first not in available or last not in available or first > last:
-                    raise ValueError
-    except ValueError:
-        label = "集数无效" if video.pgc_ref else "分 P 无效"
-        raise ValueError(f"{label}，可选 1–{len(video.pages)}，例如 1、1,3-5 或 all") from None
+    pages = parse_pages(page_spec, video.pages, strict=True)
     if not pages:
         raise ValueError("未选中任何剧集或分 P")
 
     log(f"■ {video.title} ({ref if video.pgc_ref else video.bvid})")
+    album = album_parts(video)
+    if album:
+        log(f"  P1 为整轨，P2–P{len(video.pages)} 为单曲，分别保存到「整轨」和「单曲」文件夹。")
     results = []
     for page in pages:
         try:
@@ -128,7 +120,8 @@ def inspect_video(session, url: str, page_spec: str, log=print) -> tuple[Video, 
             if audio is None:
                 raise ValueError("没有可用的 AAC 音轨")
             quality_names = {track.id: names[str(track.id)] for track in tracks if names.get(str(track.id))}
-            results.append(PageStreams(page, list(variants.values()), audio, quality_names=quality_names))
+            results.append(PageStreams(page, list(variants.values()), audio, quality_names=quality_names,
+                                       album_part=album.get(page.index)))
         except Exception as exc:
             failed = PageStreams(page, [], error=str(exc))
             results.append(failed)
@@ -166,10 +159,14 @@ def download_video_page(
         raise ValueError(f"请选择 {streams.position_label} 的可用视频轨")
 
     ref = video.pgc_ref or video.bvid
-    title = safe_name(video.title, 72)
-    folder = out if len(video.pages) == 1 else out / f"{title} [{ref}]"
-    stem = (f"{title} [{ref}]" if len(video.pages) == 1
-            else f"{page.index:02d} {safe_name(page.title, 72)}")
+    if streams.album_part:
+        folder = out / album_folder(video) / streams.album_part.folder
+        stem = streams.album_part.stem()
+    else:
+        title = safe_name(video.title, 72)
+        folder = out if len(video.pages) == 1 else out / f"{title} [{ref}]"
+        stem = (f"{title} [{ref}]" if len(video.pages) == 1
+                else f"{page.index:02d} {safe_name(page.title, 72)}")
     signature = hashlib.sha256(repr((track.identity, audio.identity)).encode()).hexdigest()[:12]
     variant = f"{track.id}-{track.codec_name}"
     dest = folder / f"{stem} [{variant}].mp4"
